@@ -45,8 +45,12 @@ OUTPUT_DIR = Path("output/screenshots")
 # UC 导航 / 过验证参数
 RECONNECT = 6      # uc_open_with_reconnect 断连时长，越长越不易被识别
 RELOAD_RECONNECT = 3   # 复核性重载（读到期日/状态）用更短的断连，省时间
-SOLVE_ROUNDS = 6   # 付款页 Turnstile 每轮点一次
-POLL_SECONDS = 8   # 点击/操作后等结果的秒数
+TURNSTILE_RELOAD_ROUNDS = 2              # 付款页 Turnstile 整轮重试次数（含重载页）
+TURNSTILE_CLICK_STRATEGIES = ("cdp", "gui")  # 单轮原地策略：先 CDP 偏移点击，超时回退 GUI 点击
+TURNSTILE_READY_WAIT = 6                 # 挂载后等待 closed Shadow DOM 复选框渲染
+TURNSTILE_POLL_SECONDS = 24              # 点击后等待 token 的秒数（避免打断 Verifying）
+TURNSTILE_CHECKBOX_OFFSET = (21, 32)     # flexible 模式下复选框像素中心（dx=9..32, dy=22..44）
+POLL_SECONDS = 8   # 点击续约按钮后等 toast 的秒数
 START_RESPONSE_SECONDS = 20  # 导航前等启动 AJAX 完成
 START_CONFIRM_ROUNDS = 4     # 接口接受后只复核状态，不重复发送启动请求
 # uc_gui_click_captcha 默认 frame="iframe" 只认第一个 iframe，而 #validateModal 里常驻另一个
@@ -353,7 +357,7 @@ _SCROLL_JS = """
            || document.querySelector('input[name="cf-turnstile-response"]')
            || document.querySelector('#freebtn');
     if (!box) return 'no-anchor';
-    box.scrollIntoView({block: 'center', inline: 'nearest'});
+    box.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
     var r = box.getBoundingClientRect();
     return Math.round(r.width) + 'x' + Math.round(r.height)
          + '@' + Math.round(r.left) + ',' + Math.round(r.top)
@@ -362,27 +366,63 @@ _SCROLL_JS = """
 })()
 """
 
-# 诊断：六轮既不报错也拿不到 token 时，摊开控件真实处境。只取 hostname 不取完整 src（可能带会话参数）。
+# 诊断：排查 Turnstile 失败时记录控件几何位置、挂载状态与 token 长度（绝不输出 token 原文）。
 _DIAG_JS = """
 (function(){
     var out = [];
-    var frames = document.querySelectorAll('iframe');
-    out.push('iframes=' + frames.length);
-    for (var i = 0; i < frames.length && i < 6; i++) {
-        var f = frames[i], r = f.getBoundingClientRect(), host = '';
-        try { host = new URL(f.src, location.href).hostname; } catch (e) {}
-        var s = window.getComputedStyle(f);
-        out.push('[' + i + ']' + (host || 'blank')
-                 + ' id=' + (f.id || '-')
-                 + ' ' + Math.round(r.width) + 'x' + Math.round(r.height)
-                 + '@' + Math.round(r.left) + ',' + Math.round(r.top)
-                 + ' vis=' + s.visibility + ' disp=' + s.display);
+    var box = document.querySelector('#cf-turnstile-pay');
+    if (box) {
+        var br = box.getBoundingClientRect();
+        out.push('pay-box=' + Math.round(br.width) + 'x' + Math.round(br.height)
+                 + '@' + Math.round(br.left) + ',' + Math.round(br.top)
+                 + ' child=' + !!box.querySelector('div'));
+    } else {
+        out.push('pay-box=false');
     }
-    out.push('pay-box=' + !!document.querySelector('#cf-turnstile-pay'));
-    out.push('turnstile-api=' + !!window.turnstile);
+    var inp = document.querySelector('input[name="cf-turnstile-response"]');
+    out.push('inp=' + (inp ? (inp.value || '').length : -1));
+    var api = !!window.turnstile;
+    out.push('turnstile-api=' + api);
+    if (api) {
+        try { out.push('api-resp=' + (turnstile.getResponse('#cf-turnstile-pay') || '').length); } catch (e) {}
+        try {
+            if (typeof turnstile.isExpired === 'function')
+                out.push('expired=' + !!turnstile.isExpired('#cf-turnstile-pay'));
+        } catch (e) {}
+    }
     out.push('freebtn=' + !!document.querySelector('#freebtn'));
     out.push('gate=' + !!document.querySelector('#validateModal.show'));
     return out.join(' | ');
+})()
+"""
+
+_TURNSTILE_EXPIRED_JS = """
+(function(){
+    try { return !!(window.turnstile && typeof turnstile.isExpired === 'function' && turnstile.isExpired('#cf-turnstile-pay')); }
+    catch (e) { return false; }
+})()
+"""
+
+_TURNSTILE_RESET_JS = """
+(function(){
+    try { if (window.turnstile) { turnstile.reset('#cf-turnstile-pay'); return true; } } catch (e) {}
+    return false;
+})()
+"""
+
+_FINGERPRINT_JS = """
+(function(){
+    var c = document.createElement('canvas');
+    var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+    var dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    return {
+        ua: navigator.userAgent,
+        webdriver: navigator.webdriver,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        webgl: !!gl,
+        vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+        renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
+    };
 })()
 """
 
@@ -395,6 +435,15 @@ def js(sb, script, label: str = ""):
         return sb.execute_script("return " + script.strip())
     except Exception as e:
         logger.warning(f"🧩 JS 执行失败{'（' + label + '）' if label else ''}: {e}")
+        return None
+
+
+def cdp_js(sb, script, label: str = ""):
+    """在 CDP Mode 下执行 JS 表达式（不得前置 return，也不得顶层声明 const/let）。"""
+    try:
+        return sb.cdp.evaluate(script.strip())
+    except Exception as e:
+        logger.warning(f"🧩 CDP JS 执行失败{'（' + label + '）' if label else ''}: {e}")
         return None
 
 
@@ -528,17 +577,28 @@ class CastleClient:
     def __init__(self, sb, account_idx: int):
         self.sb = sb
         self.account_idx = account_idx
+        self._in_cdp_mode = False
+
+    def _eval_js(self, script: str, label: str = ""):
+        if self._in_cdp_mode:
+            return cdp_js(self.sb, script, label)
+        return js(self.sb, script, label)
 
     # ---- 基础 ----
     def take_screenshot(self, server_id: str, stage: str) -> str:
         """save_screenshot 走 basename + folder，避免把绝对路径当文件名。UC 只截可视区，
         与旧 Playwright full_page 不同，但足够看清 toast/状态。"""
         try:
-            if not self.sb.driver.window_handles:
-                return ""
             path = screenshot_path(self.account_idx, server_id, stage)
             folder = os.path.dirname(path) or None
-            self.sb.save_screenshot(os.path.basename(path), folder=folder)
+            if self._in_cdp_mode:
+                if folder:
+                    Path(folder).mkdir(parents=True, exist_ok=True)
+                self.sb.cdp.save_screenshot(os.path.basename(path), folder=folder)
+            else:
+                if not self.sb.driver.window_handles:
+                    return ""
+                self.sb.save_screenshot(os.path.basename(path), folder=folder)
             if os.path.exists(path):
                 logger.info("📸 截图已保存")
                 return path
@@ -548,6 +608,8 @@ class CastleClient:
             return ""
 
     def _body_text(self) -> str:
+        if self._in_cdp_mode:
+            return self._eval_js("(function(){ return document.body ? document.body.innerText : ''; })()", "body") or ""
         try:
             return self.sb.get_text("body")
         except Exception:
@@ -556,7 +618,12 @@ class CastleClient:
     def dismiss_cookie_banner(self):
         """cookie 同意横幅在 cookie_consent 缺失时渲染，会遮挡 #freebtn。"""
         try:
-            if self.sb.is_element_visible("#cookieAcceptAll"):
+            if self._in_cdp_mode:
+                if self.sb.cdp.is_element_visible("#cookieAcceptAll"):
+                    self.sb.cdp.click("#cookieAcceptAll")
+                    time.sleep(0.5)
+                    logger.info("🍪 已接受 cookie 横幅")
+            elif self.sb.is_element_visible("#cookieAcceptAll"):
                 self.sb.click("#cookieAcceptAll")
                 time.sleep(0.5)
                 logger.info("🍪 已接受 cookie 横幅")
@@ -566,6 +633,8 @@ class CastleClient:
     def captcha_gate_active(self) -> bool:
         """全站验证闸门：任意 AJAX 返回 captcha_required 时弹出 #validateModal + Turnstile。"""
         try:
+            if self._in_cdp_mode:
+                return bool(self.sb.cdp.is_element_present("#validateModal.show"))
             return bool(self.sb.is_element_present("#validateModal.show"))
         except Exception:
             return False
@@ -583,16 +652,21 @@ class CastleClient:
         """轮询等 CSRF 注入链就绪（最多 20 秒）。任何状态变更请求前都要先过这一关。"""
         for _ in range(40):
             try:
-                if self.sb.execute_script("return " + self.CSRF_READY):
+                ready = (
+                    self.sb.cdp.evaluate(self.CSRF_READY)
+                    if self._in_cdp_mode
+                    else self.sb.execute_script("return " + self.CSRF_READY)
+                )
+                if ready:
                     return True
             except Exception:
                 pass
             time.sleep(0.5)
         # 只记长度和布尔值，绝不打印 token 本身
-        meta_len = js(self.sb,
+        meta_len = self._eval_js(
                       "((document.querySelector('meta[name=\"csrf-token\"]') || {}).content || '').length",
                       "meta")
-        has_hook = js(self.sb,
+        has_hook = self._eval_js(
                       "!!(window.jQuery && jQuery.ajaxSettings"
                       " && typeof jQuery.ajaxSettings.beforeSend === 'function')",
                       "hook")
@@ -760,61 +834,120 @@ class CastleClient:
                 return StartStatus.STOPPED, "启动请求结果未确认，未重复发送"
             return StartStatus.FAILED, str(e)
 
-    # ---- 付款页 Turnstile（原 sb_pay.py 的三段结构）----
-    def solved(self) -> bool:
-        return bool(js(self.sb, _SOLVED_JS, "solved"))
+    # ---- 付款页 Turnstile（CDP Mode，断开 WebDriver 后加载与点击）----
+    def _enter_cdp_mode(self, url: str):
+        self.sb.activate_cdp_mode(url)
+        self._in_cdp_mode = True
+        fp = self._eval_js(_FINGERPRINT_JS, "fingerprint")
+        if fp:
+            logger.info(f"🧭 浏览器指纹: {fp}")
 
-    def click_captcha(self) -> str:
-        """点一次验证码，返回实际走的定位方式（只为日志可读）。先按 PAY_FRAME，异常退回默认。"""
+    def _exit_cdp_mode(self):
+        if not self._in_cdp_mode:
+            return
+        self._in_cdp_mode = False
         try:
-            self.sb.uc_gui_click_captcha(frame=PAY_FRAME)
-            return f"frame={PAY_FRAME}"
+            self.sb.reconnect(2)
         except Exception as e:
-            logger.info(f"🧩 按 {PAY_FRAME} 定位失败({e})，退回默认 iframe")
-        try:
-            self.sb.uc_gui_click_captcha()
-            return "frame=iframe(默认)"
-        except Exception as e:
-            return f"两种定位均异常: {e}"
+            logger.warning(f"⚠️ CDP 退出重连异常: {e}")
 
-    def handle_pay_turnstile(self) -> bool:
-        """先看是否静默通过（managed 模式常自己就过，省掉会白点六轮）→ 解除裁剪 → 最多 6 轮点击。"""
-        time.sleep(2)
-        if self.solved():
-            logger.info("🧩 turnstile 已静默通过")
-            return True
-
-        expanded = None
-        for _ in range(3):
-            expanded = js(self.sb, _EXPAND_JS, "expand")
+    def _wait_pay_ready_cdp(self):
+        for _ in range(30):
+            try:
+                if self.sb.cdp.evaluate("typeof window.freePay === 'function'"):
+                    break
+            except Exception:
+                pass
             time.sleep(0.5)
-        logger.info(f"🧩 解除裁剪: {expanded}")
-        logger.info(f"🧩 诊断: {js(self.sb, _DIAG_JS, 'diag')}")
+        self.wait_csrf_ready()
+        self.dismiss_cookie_banner()
 
-        for attempt in range(1, SOLVE_ROUNDS + 1):
-            if self.solved():
-                logger.info(f"🧩 turnstile 已通过（第 {attempt - 1} 轮后）")
-                return True
-            # 每轮都重新滚：点击、页面重排都可能把控件再挪出视口
-            logger.info(f"🧩 第 {attempt}/{SOLVE_ROUNDS} 轮 滚动 {js(self.sb, _SCROLL_JS, 'scroll')}")
-            logger.info(f"🧩   点击 -> {self.click_captcha()}")
-            for _ in range(POLL_SECONDS * 2):
-                time.sleep(0.5)
-                if self.solved():
-                    logger.info(f"🧩 turnstile 已通过（第 {attempt} 轮）")
+    def solved(self) -> bool:
+        return bool(self._eval_js(_SOLVED_JS, "solved"))
+
+    def click_captcha(self, mode: str = "cdp") -> str:
+        """在 CDP Mode 下显式点击 #cf-turnstile-pay 复选框中心，避免命中隐藏弹窗 #cf-turnstile-validate。"""
+        dx, dy = TURNSTILE_CHECKBOX_OFFSET
+        rect = None
+        try:
+            rect = self.sb.cdp.get_gui_element_rect(PAY_FRAME, timeout=3)
+        except Exception:
+            pass
+        try:
+            if mode == "cdp":
+                try:
+                    self.sb.cdp.bring_active_window_to_front()
+                except Exception:
+                    pass
+                self.sb.cdp.click_with_offset(PAY_FRAME, dx, dy, scroll=False)
+                return f"cdp:click_with_offset({PAY_FRAME}, +{dx}, +{dy}) rect={rect}"
+            self.sb.cdp.gui_click_with_offset(PAY_FRAME, dx, dy)
+            return f"gui:gui_click_with_offset({PAY_FRAME}, +{dx}, +{dy}) rect={rect}"
+        except Exception as e:
+            return f"{mode} 点击异常: {e}"
+
+    def handle_pay_turnstile(self, pay_url: str = "") -> bool:
+        """CDP Mode 过付款页 Turnstile：等容器与复选框渲染 → 解除裁剪 → 原地先 CDP 后 GUI 点击，必要时重载页重试。"""
+        for attempt in range(1, TURNSTILE_RELOAD_ROUNDS + 1):
+            if attempt > 1 and pay_url:
+                logger.info(f"🧩 Turnstile 第 {attempt}/{TURNSTILE_RELOAD_ROUNDS} 轮重载付款页重试")
+                self.sb.cdp.open(pay_url)
+                self._wait_pay_ready_cdp()
+                if not self.sb.cdp.is_element_present(PAY_FRAME):
+                    logger.info("🧩 重载后付款页未渲染 Turnstile 控件，无需过验证")
                     return True
 
-        logger.warning(f"🧩 turnstile {SOLVE_ROUNDS} 轮均未通过")
-        logger.warning(f"🧩 收尾诊断: {js(self.sb, _DIAG_JS, 'diag')}")
+            try:
+                self.sb.cdp.wait_for_element_visible(f"{PAY_FRAME} > div", timeout=15)
+            except Exception as e:
+                logger.info(f"🧩 等待 Turnstile 容器可见超时({e})，继续检测")
+
+            time.sleep(TURNSTILE_READY_WAIT)
+            if self.solved():
+                logger.info(f"🧩 turnstile 已静默通过（第 {attempt} 轮）")
+                return True
+
+            expanded = self._eval_js(_EXPAND_JS, "expand")
+            logger.info(f"🧩 第 {attempt}/{TURNSTILE_RELOAD_ROUNDS} 轮 解除裁剪: {expanded}")
+            logger.info(f"🧩 诊断: {self._eval_js(_DIAG_JS, 'diag')}")
+
+            for idx, mode in enumerate(TURNSTILE_CLICK_STRATEGIES, 1):
+                if self.solved():
+                    logger.info(f"🧩 turnstile 已通过（第 {attempt} 轮策略 {idx - 1} 后）")
+                    return True
+                if idx > 1 and self._eval_js(_TURNSTILE_EXPIRED_JS, "expired"):
+                    logger.info("🧩 Turnstile 已过期，先 reset 再补点")
+                    self._eval_js(_TURNSTILE_RESET_JS, "reset")
+                    time.sleep(TURNSTILE_READY_WAIT)
+                    if self.solved():
+                        logger.info(f"🧩 turnstile reset 后已静默通过（第 {attempt} 轮）")
+                        return True
+                logger.info(
+                    f"🧩 第 {attempt}/{TURNSTILE_RELOAD_ROUNDS} 轮 "
+                    f"策略 {idx}/{len(TURNSTILE_CLICK_STRATEGIES)}({mode}) "
+                    f"滚动 {self._eval_js(_SCROLL_JS, 'scroll')}"
+                )
+                time.sleep(0.5)
+                logger.info(f"🧩   点击 -> {self.click_captcha(mode)}")
+                for _ in range(TURNSTILE_POLL_SECONDS):
+                    time.sleep(1)
+                    if self.solved():
+                        logger.info(f"🧩 turnstile 已通过（第 {attempt} 轮/{mode}）")
+                        return True
+
+        logger.warning(f"🧩 turnstile {TURNSTILE_RELOAD_ROUNDS} 轮均未通过")
+        logger.warning(f"🧩 收尾诊断: {self._eval_js(_DIAG_JS, 'diag')}")
         return False
 
     def toast_text(self) -> str:
         """站点续约/开机结果都经 iziToast 呈现，用作补充信息。可能同时多条或一条都没有，
         JS 一次拿全、缺失时返回空串。"""
-        return js(self.sb, """
-            Array.from(document.querySelectorAll('.iziToast-message'))
-                .map(function(e){ return (e.textContent || '').trim(); })
-                .filter(Boolean).join(' | ')
+        return self._eval_js("""
+            (function(){
+                return Array.from(document.querySelectorAll('.iziToast-message'))
+                    .map(function(e){ return (e.textContent || '').trim(); })
+                    .filter(Boolean).join(' | ');
+            })()
         """, "toast") or ""
 
     # ---- 续约 ----
@@ -830,67 +963,71 @@ class CastleClient:
             return "", 0
 
     def renew(self, sid: str) -> Tuple[RenewalStatus, str, str, str, int]:
-        """续约。付款页开 Turnstile 就先 UC 过验证，再点 #freebtn，
+        """续约。以 CDP Mode 打开付款页过 Turnstile 并点 #freebtn，退出重连后
         用"到期日前移"（硬）+ toast（辅）判成败。"""
         masked = mask_id(sid)
         screenshot_file, expiry, days = "", "", 0
         pay_url = f"{BASE}/servers/pay/index/{sid}"
+        toast = ""
+        gate_after_click = False
         try:
-            logger.info("📄 访问续约页面...")
-            open_uc_page(self.sb, pay_url, RECONNECT)
-            for _ in range(30):
-                try:
-                    if self.sb.execute_script("return typeof window.freePay === 'function'"):
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            self.wait_csrf_ready()
-            self.dismiss_cookie_banner()
+            logger.info("📄 访问续约页面 (CDP Mode)...")
+            self._enter_cdp_mode(pay_url)
+            try:
+                self._wait_pay_ready_cdp()
 
-            expiry, days = parse_expiry(self._body_text())
-            if expiry:
-                logger.info(f"📅 到期: {convert_date(expiry)} ({days}天)")
+                expiry, days = parse_expiry(self._body_text())
+                if expiry:
+                    logger.info(f"📅 到期: {convert_date(expiry)} ({days}天)")
 
-            # #cf-turnstile-pay 存在才过验证。showCaptcha 按会话现算，UC 会话常拿到假：
-            # 没控件就直接点 #freebtn，硬跑六轮只会白等 70 秒再误报"验证码没过"。
-            if self.sb.is_element_present(PAY_FRAME):
-                logger.warning("🤖 付款页已开启 Turnstile 验证码，UC 模式过验证")
-                if not self.handle_pay_turnstile():
+                # #cf-turnstile-pay 存在才过验证。showCaptcha 按会话现算：
+                # 没控件就直接点 #freebtn，避免白等。
+                if self.sb.cdp.is_element_present(PAY_FRAME):
+                    logger.warning("🤖 付款页已开启 Turnstile 验证码，CDP 模式过验证")
+                    if not self.handle_pay_turnstile(pay_url):
+                        screenshot_file = self.take_screenshot(sid, "captcha")
+                        return (RenewalStatus.CAPTCHA_REQUIRED, "付款页 Turnstile 自动过验证失败",
+                                screenshot_file, expiry, days)
+                else:
+                    logger.info("付款页未渲染 Turnstile 控件，无需过验证")
+
+                if self.captcha_gate_active():
+                    logger.warning("🤖 会话已被验证码闸门锁定")
                     screenshot_file = self.take_screenshot(sid, "captcha")
-                    return (RenewalStatus.CAPTCHA_REQUIRED, "付款页 Turnstile 自动过验证失败",
+                    return (RenewalStatus.CAPTCHA_REQUIRED, "会话需通过 Turnstile 验证",
                             screenshot_file, expiry, days)
-            else:
-                logger.info("付款页未渲染 Turnstile 控件，无需过验证")
 
-            if self.captcha_gate_active():
-                logger.warning("🤖 会话已被验证码闸门锁定")
-                screenshot_file = self.take_screenshot(sid, "captcha")
-                return (RenewalStatus.CAPTCHA_REQUIRED, "会话需通过 Turnstile 验证",
-                        screenshot_file, expiry, days)
+                if not self.sb.cdp.is_element_present("#freebtn"):
+                    logger.error("❌ 找不到续约按钮")
+                    screenshot_file = self.take_screenshot(sid, "no_button")
+                    return RenewalStatus.FAILED, "找不到续约按钮", screenshot_file, expiry, days
 
-            if not self.sb.is_element_present("#freebtn"):
-                logger.error("❌ 找不到续约按钮")
-                screenshot_file = self.take_screenshot(sid, "no_button")
-                return RenewalStatus.FAILED, "找不到续约按钮", screenshot_file, expiry, days
+                if not self.wait_csrf_ready():
+                    screenshot_file = self.take_screenshot(sid, "no_csrf")
+                    return (RenewalStatus.FAILED, "会话未携带 CSRF token（Cookie 可能已失效）",
+                            screenshot_file, expiry, days)
 
-            if not self.wait_csrf_ready():
-                screenshot_file = self.take_screenshot(sid, "no_csrf")
-                return (RenewalStatus.FAILED, "会话未携带 CSRF token（Cookie 可能已失效）",
-                        screenshot_file, expiry, days)
+                # 点按钮而不是自发请求：freePay() 读 turnstile token，castle.js 补 X-CSRF-Token
+                logger.info(f"🖱️ 服务器 {masked} 已请求续约")
+                self._eval_js(
+                    "(function(){ var el = document.querySelector('#freebtn'); "
+                    "if (el) el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'}); })()",
+                    "scroll_freebtn",
+                )
+                time.sleep(0.2)
+                self.sb.cdp.click("#freebtn", scroll=False)
+                for _ in range(POLL_SECONDS * 2):
+                    time.sleep(0.5)
+                    if self.sb.cdp.is_element_visible(".iziToast-message"):
+                        break
+                toast = self.toast_text()
+                logger.info(f"🔔 toast: {toast or '(空)'}")
+                gate_after_click = self.captcha_gate_active()
+                screenshot_file = self.take_screenshot(sid, "renew")
+            finally:
+                self._exit_cdp_mode()
 
-            # 点按钮而不是自发请求：freePay() 读 turnstile token，castle.js 补 X-CSRF-Token
-            logger.info(f"🖱️ 服务器 {masked} 已请求续约")
-            self.sb.click("#freebtn")
-            for _ in range(POLL_SECONDS * 2):
-                time.sleep(0.5)
-                if self.sb.is_element_visible(".iziToast-message"):
-                    break
-            toast = self.toast_text()
-            logger.info(f"🔔 toast: {toast or '(空)'}")
-            screenshot_file = self.take_screenshot(sid, "renew")
-
-            # 判定：到期日前移是硬判据（重载复核），toast 为辅
+            # 判定：到期日前移是硬判据（重连后重载复核），toast 为辅
             new_expiry, new_days = self._reload_expiry(pay_url)
             if new_expiry:
                 if expiry_advanced(expiry, new_expiry):
@@ -907,7 +1044,7 @@ class CastleClient:
                 logger.info(f"📝 结果: {msg}")
                 return status, msg, screenshot_file, expiry, days
 
-            if self.captcha_gate_active():
+            if gate_after_click or self.captcha_gate_active():
                 logger.warning("📝 结果: 点击后被验证码闸门拦截")
                 return (RenewalStatus.CAPTCHA_REQUIRED, "会话需通过 Turnstile 验证",
                         screenshot_file, expiry, days)
@@ -954,7 +1091,11 @@ def process_account(cookie_str: str, idx: int, notifier: Notifier,
     now = lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # UC 用 window.open 新建标签后关闭旧标签；弹窗被拦截会关闭唯一窗口，令后续重连失败。
-    kwargs = {"uc": True, "headless": False, "chromium_arg": "--disable-popup-blocking"}
+    # Linux 无 GPU 环境下同时开启 SwiftShader WebGL，保持跨平台调试兼容。
+    chromium_arg = "--disable-popup-blocking"
+    if sys.platform.startswith("linux"):
+        chromium_arg += ",--enable-unsafe-swiftshader"
+    kwargs = {"uc": True, "headless": False, "chromium_arg": chromium_arg}
     if proxy:
         kwargs["proxy"] = proxy
         logger.info("🌐 浏览器经代理出网")   # 不打印地址：仓库公开，Actions 日志同样公开

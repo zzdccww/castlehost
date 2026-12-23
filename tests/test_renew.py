@@ -258,5 +258,94 @@ class AccountStartVerificationTests(unittest.TestCase):
                         self.assertEqual(results[0].start_msg, "initial request result")
 
 
+class PayTurnstileCDPTests(unittest.TestCase):
+    def setUp(self):
+        self.sb = Mock()
+        self.sb.cdp = Mock()
+        self.sb.cdp.get_gui_element_rect.return_value = {"x": 765, "y": 463, "width": 814, "height": 65}
+        self.client = renew.CastleClient(self.sb, 0)
+        sleep = patch.object(renew.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def test_scroll_js_uses_instant_behavior_and_iife(self):
+        self.assertIn("behavior: 'instant'", renew._SCROLL_JS)
+        for script in (
+            renew._SOLVED_JS,
+            renew._EXPAND_JS,
+            renew._SCROLL_JS,
+            renew._DIAG_JS,
+            renew._TURNSTILE_EXPIRED_JS,
+            renew._TURNSTILE_RESET_JS,
+            renew._FINGERPRINT_JS,
+        ):
+            stripped = script.strip()
+            self.assertTrue(stripped.startswith("(function(){") or stripped.startswith("(function() {"))
+            self.assertTrue(stripped.endswith("})()"))
+
+    def test_click_captcha_targets_pay_frame_with_measured_center_offset(self):
+        self.client._in_cdp_mode = True
+        desc_cdp = self.client.click_captcha("cdp")
+        self.sb.cdp.click_with_offset.assert_called_once_with(
+            renew.PAY_FRAME,
+            renew.TURNSTILE_CHECKBOX_OFFSET[0],
+            renew.TURNSTILE_CHECKBOX_OFFSET[1],
+            scroll=False,
+        )
+        self.assertIn("cdp:click_with_offset", desc_cdp)
+
+        desc_gui = self.client.click_captcha("gui")
+        self.sb.cdp.gui_click_with_offset.assert_called_once_with(
+            renew.PAY_FRAME,
+            renew.TURNSTILE_CHECKBOX_OFFSET[0],
+            renew.TURNSTILE_CHECKBOX_OFFSET[1],
+        )
+        self.assertIn("gui:gui_click_with_offset", desc_gui)
+
+    def test_handle_pay_turnstile_falls_back_from_cdp_to_gui_and_resets_if_expired(self):
+        self.client._in_cdp_mode = True
+        solved_seq = [False, False] + [False] * renew.TURNSTILE_POLL_SECONDS + [False, False, True]
+        with patch.object(self.client, "solved", side_effect=solved_seq), \
+                patch.object(self.client, "_eval_js", side_effect=[
+                    "done", "diag", "814x65@765,463", True, True, "814x65@765,463",
+                ]) as eval_js:
+            self.assertTrue(self.client.handle_pay_turnstile(renew.BASE + "/servers/pay/index/12345"))
+        self.sb.cdp.click_with_offset.assert_called_once()
+        self.sb.cdp.gui_click_with_offset.assert_called_once()
+        self.assertIn(renew._TURNSTILE_RESET_JS, [call.args[0] for call in eval_js.call_args_list])
+
+    def test_renew_enters_cdp_mode_and_always_reconnects_before_reload_expiry(self):
+        self.sb.cdp.is_element_present.side_effect = lambda sel: sel in (renew.PAY_FRAME, "#freebtn")
+        self.sb.cdp.is_element_visible.side_effect = lambda sel: sel == ".iziToast-message"
+        self.sb.cdp.evaluate.return_value = True
+        with patch.object(self.client, "_body_text", return_value="действует до 28.12.2026"), \
+                patch.object(self.client, "handle_pay_turnstile", return_value=True) as handle_ts, \
+                patch.object(self.client, "toast_text", return_value="Вы успешно оплатили сервер на 1 д."), \
+                patch.object(self.client, "take_screenshot", return_value="shot.png"), \
+                patch.object(self.client, "_reload_expiry", return_value=("29.12.2026", 6)):
+            status, _, shot, expiry, days = self.client.renew("12345")
+        self.assertIs(status, renew.RenewalStatus.SUCCESS)
+        self.assertEqual(shot, "shot.png")
+        self.assertEqual(expiry, "29.12.2026")
+        self.assertEqual(days, 6)
+        self.sb.activate_cdp_mode.assert_called_once_with(renew.BASE + "/servers/pay/index/12345")
+        handle_ts.assert_called_once_with(renew.BASE + "/servers/pay/index/12345")
+        self.sb.cdp.click.assert_called_once_with("#freebtn", scroll=False)
+        self.sb.reconnect.assert_called_once_with(2)
+        self.assertFalse(self.client._in_cdp_mode)
+
+    def test_renew_reconnects_even_when_turnstile_fails(self):
+        self.sb.cdp.is_element_present.side_effect = lambda sel: sel == renew.PAY_FRAME
+        self.sb.cdp.evaluate.return_value = True
+        with patch.object(self.client, "_body_text", return_value="действует до 28.12.2026"), \
+                patch.object(self.client, "handle_pay_turnstile", return_value=False), \
+                patch.object(self.client, "take_screenshot", return_value="cap.png"):
+            status, _, shot, _, _ = self.client.renew("12345")
+        self.assertIs(status, renew.RenewalStatus.CAPTCHA_REQUIRED)
+        self.assertEqual(shot, "cap.png")
+        self.sb.reconnect.assert_called_once_with(2)
+        self.assertFalse(self.client._in_cdp_mode)
+
+
 if __name__ == "__main__":
     unittest.main()

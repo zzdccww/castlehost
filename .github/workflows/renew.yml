@@ -8,8 +8,10 @@ permissions:
 
 jobs:
   add_time:
-    runs-on: ubuntu-latest
-    # 30 分钟：UC 模式 + uc_open_with_reconnect 比 headless 慢，付款页 Turnstile 最坏 6 轮点击各等 8 秒
+    # 2026-12-21 起 ubuntu-26.04 + Xvfb + SwiftShader 被 Cloudflare Turnstile 稳定拒验；
+    # 切换 windows-latest（Direct3D11 渲染指纹），并将 sing-box 与主脚本托管在同一 pwsh step。
+    runs-on: windows-latest
+    # 30 分钟：UC + CDP 模式比 headless 慢，预留多轮 Turnstile 与开机复核时间
     timeout-minutes: 30
 
     steps:
@@ -22,47 +24,19 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
+        shell: pwsh
         run: |
-          # UC 模式靠真实鼠标点击，不能 headless：SeleniumBase 官方明确 headless 下 UC 可被检测，
-          # 必须有显示。xvfb 提供虚拟显示，xdotool / scrot 是 pyautogui 在 Linux 上取屏和移动鼠标的依赖。
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot
+          python -m pip install --upgrade pip
           pip install seleniumbase requests pynacl
           seleniumbase install chromedriver
 
-      - name: Start Proxy Tunnel
+      - name: Start Proxy Tunnel & Run Castle-Host renewal script
+        shell: pwsh
         env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
           PROXY_URL: ${{ secrets.PROXY_URL }}
-        run: |
-          if [ -z "$PROXY_URL" ]; then
-            echo "PROXY_URL 未设置，跳过代理隧道，renew.py 直连出网"
-            exit 0
-          fi
-          SINGBOX_VER="1.11.0"
-          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-          tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-          mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
-          chmod +x ./sing-box
-          python3 proxy_handler.py
-          if [ ! -f config.json ]; then
-            echo "代理配置生成失败"
-            exit 1
-          fi
-          nohup ./sing-box run -c config.json > singbox.log 2>&1 &
-          sleep 5
-          # 隧道没起来就立即失败：否则浏览器指向死端口，每台服务器都会推一条"续约失败"通知
-          if ! pgrep -f "sing-box run" >/dev/null; then
-            echo "sing-box 启动失败"
-            tail -n 50 singbox.log 2>/dev/null || true
-            exit 1
-          fi
-          # 目标站连通性探测（诊断用，失败仅告警，最终结果由 renew.py 判定）
-          # 不打印出口 IP：仓库公开时 Actions 日志同样公开，会暴露代理节点地址
-          curl -x http://127.0.0.1:8118 -sS -o /dev/null -w "castle-host via-proxy HTTP=%{http_code}\n" \
-            --max-time 25 https://cp.castle-host.com/servers || echo "经代理访问 castle-host 失败"
 
-      - name: Run Castle-Host renewal script
-        env:
           # Castle-Host 认证（必需）
           CASTLE_COOKIES: ${{ secrets.CASTLE_COOKIES }}
 
@@ -78,18 +52,63 @@ jobs:
           # PROXY_URL 为空时此值为空串，renew.py 的 norm_proxy 转 None 直连。
           # Telegram / GitHub API 的 requests 请求始终直连，不受代理影响。
           CHROME_PROXY: ${{ secrets.PROXY_URL != '' && 'http://127.0.0.1:8118' || '' }}
-        # xvfb-run 包住整个脚本：UC 模式靠真实鼠标点击，整段续约/开机都需要这块虚拟显示。
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python renew.py
-
-
-      - name: Stop Proxy Tunnel
-        if: always()
         run: |
-          pkill -f "sing-box run" 2>/dev/null || true
-          if [ -f singbox.log ]; then
-            echo "--- singbox.log ---"
-            tail -n 200 singbox.log
-          fi
+          # Windows runner 的 Job Object 会在 step 退出时回收后台子进程，
+          # 因此 sing-box.exe 与 renew.py 必须在同一个 pwsh step 内用 try/finally 托管。
+          $proxyProc = $null
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:PROXY_URL)) {
+              Write-Host "PROXY_URL 未设置，跳过代理隧道，renew.py 直连出网"
+            } else {
+              $SINGBOX_VER = "1.11.0"
+              $zipPath = "sing-box-$SINGBOX_VER-windows-amd64.zip"
+              Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VER/$zipPath" -OutFile $zipPath
+              Expand-Archive -Path $zipPath -DestinationPath "." -Force
+              Move-Item -Path "sing-box-$SINGBOX_VER-windows-amd64\sing-box.exe" -Destination ".\sing-box.exe" -Force
+              python proxy_handler.py
+              if (-not (Test-Path "config.json")) {
+                Write-Host "代理配置生成失败"
+                exit 1
+              }
+              $proxyProc = Start-Process -FilePath ".\sing-box.exe" `
+                -ArgumentList "run", "-c", "config.json" `
+                -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput "singbox.log" `
+                -RedirectStandardError "singbox.err.log"
+              Start-Sleep -Seconds 5
+              # 隧道没起来就立即失败：否则浏览器指向死端口，每台服务器都会推一条"续约失败"通知
+              if ($proxyProc.HasExited) {
+                Write-Host "sing-box 启动失败"
+                if (Test-Path "singbox.log") { Get-Content "singbox.log" -Tail 50 }
+                if (Test-Path "singbox.err.log") { Get-Content "singbox.err.log" -Tail 50 }
+                exit 1
+              }
+              # 目标站连通性探测（诊断用，失败仅告警，最终结果由 renew.py 判定）
+              # 不打印出口 IP：仓库公开时 Actions 日志同样公开，会暴露代理节点地址
+              curl.exe -x http://127.0.0.1:8118 -sS -o NUL -w "castle-host via-proxy HTTP=%{http_code}`n" `
+                --max-time 25 https://cp.castle-host.com/servers
+              if ($LASTEXITCODE -ne 0) { Write-Host "经代理访问 castle-host 失败" }
+              $global:LASTEXITCODE = 0
+            }
+
+            python renew.py
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } finally {
+            if ($proxyProc -and -not $proxyProc.HasExited) {
+              Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            if (Test-Path "singbox.log") {
+              Write-Host "--- singbox.log ---"
+              Get-Content "singbox.log" -Tail 200
+            }
+            if (Test-Path "singbox.err.log") {
+              Write-Host "--- singbox.err.log ---"
+              Get-Content "singbox.err.log" -Tail 200
+            }
+          }
 
       - name: 清理工作流记录
         uses: Mattraks/delete-workflow-runs@v2

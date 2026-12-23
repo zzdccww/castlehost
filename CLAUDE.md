@@ -125,11 +125,16 @@ PROXY_URL='vless://uuid@host:443?security=tls&type=ws&path=/ws' python proxy_han
 
 站点同时在 DDoS-Guard 之后（`__ddg8_/9_/10_` cookie）。
 
-**付款页 Turnstile 过验证的三段结构**（`handle_pay_turnstile()`，照搬 katabump）：先查是否静默通过（managed 模式常常自己就过，省掉这步会白点六轮）→ 注入 `_EXPAND_JS` 解除父容器 `overflow:hidden` 裁剪并把 iframe 撑回可见尺寸 → 最多 6 轮点击，每轮先滚进视口再 `click_captcha()`，轮询 8 秒。
+**付款页 Turnstile 过验证（CDP Mode + `windows-latest`）**：
+
+- 2026-12-21 起 `ubuntu-26.04` + Xvfb + `SwiftShader Device (Subzero)` 环境在同代理下被 Cloudflare Turnstile 稳定拒验（与 `D:\luneshost` 同日复现），因此 `.github/workflows/renew.yml` 改用 `windows-latest`（Direct3D11 渲染指纹）；Windows runner 的 Job Object 会在 step 结束时回收后台进程，因此 `sing-box.exe` 启停与 `python renew.py` 托管在同一个 `pwsh` step 的 `try/finally` 中。
+- `renew()` 通过 `sb.activate_cdp_mode(pay_url)` 在断开 ChromeDriver 的状态下加载付款页与点击 `#freebtn`，退出时在 `finally` 里 `sb.reconnect(2)` 衔接后续复核与 Cookie 回收。
+- 付款页上 `#cf-turnstile-validate`（隐藏弹窗）排在 `#cf-turnstile-pay` 之前且同样带 `class="cf-turnstile"`，不能直接调无目标选择器的 `sb.cdp.solve_captcha()`；必须显式针对 `#cf-turnstile-pay` 调用 `sb.cdp.click_with_offset(PAY_FRAME, 21, 32, scroll=False)`（flexible 模式下复选框像素中心），超时回退 `sb.cdp.gui_click_with_offset(PAY_FRAME, 21, 32)`。
+- 页面全局设置了 `html { scroll-behavior: smooth; }`，滚动定位必须带 `behavior: 'instant'`，且 CDP Mode 下的 `evaluate()` 共享全局作用域，所有注入脚本保持 IIFE `(function(){...})()` 形式且禁止顶层 `const`/`let`。
 
 **CI 代理链路（借鉴 luneshost 项目）。** workflow 可选地在 runner 本机拉起隧道，链路是：
 
-`PROXY_URL`（节点分享链接）→ `proxy_handler.py` 解析成 sing-box `config.json`（mixed 入站 `127.0.0.1:8118`）→ `nohup ./sing-box run` 后台常驻 → `CHROME_PROXY=http://127.0.0.1:8118` 传给 `renew.py` → `norm_proxy()` 剥掉 scheme → `SB(proxy="127.0.0.1:8118")`，Chrome 全局走隧道。
+`PROXY_URL`（节点分享链接）→ `proxy_handler.py` 解析成 sing-box `config.json`（mixed 入站 `127.0.0.1:8118`）→ 同 `pwsh` step 内 `Start-Process .\sing-box.exe` 后台常驻 → `CHROME_PROXY=http://127.0.0.1:8118` 传给 `renew.py` → `norm_proxy()` 剥掉 scheme → `SB(proxy="127.0.0.1:8118")`，Chrome 全局走隧道。
 
 三点约束：
 
